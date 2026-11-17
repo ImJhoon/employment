@@ -78,48 +78,14 @@
 <h3 id="grab-user-id-cache-title">인증 요청의 반복 ID 조회를 제거해 DB 왕복을 절반으로 줄이고 처리량 1.95배 개선</h3></header>
 <h4 class="block-label">문제</h4><p> JWT에는 외부 식별자인 publicId를 담고, 백엔드 로직과 다른 테이블의 회원 참조에는 내부 ID인 users.id를 사용했습니다. 로그인 이후에도 인증 API가 내부 ID를 얻을 때마다 같은 회원을 DB에서 다시 조회했습니다. 이 반복 비용이 실제 병목인지 확인하기 위해 기준선을 먼저 측정했습니다.</p>
 <h4 class="block-label">원인</h4><p> 내 정보 조회는 ID 변환과 회원 정보 조회가 각각 별도 읽기 트랜잭션을 열었습니다. SELECT는 단순했지만 요청마다 커넥션을 두 번 빌렸고, ID 변환이 요청당 DB 왕복 약 4회 중 2회를 차지했습니다. 운영 DB와 비슷하도록 왕복 지연을 약 3ms로 설정한 환경에서는 VU 800부터 커넥션 풀이 포화되며 지연이 늘었습니다.</p>
-<h4 class="block-label">해결</h4><p>ID 매핑 캐시와 캐시 누락 경로 개선을 함께 적용했습니다.</p>
-<ul class="detail-list"><li><strong class="item-label">캐시 대상과 위치:</strong> 변경되지 않는 publicId → 내부 userId 매핑만 Caffeine 로컬 메모리에 저장했습니다. 적중하면 ID 변환을 위한 DB 접근이 사라집니다. 원격 캐시의 네트워크 왕복도 추가하지 않습니다.</li><li><strong class="item-label">만료와 용량:</strong> ID 매핑이 변경되지 않고 탈퇴 시에도 회원 행을 유지하므로 TTL·명시적 무효화를 생략했습니다. 캐시는 최대 10만 항목으로 제한하고, 없는 회원은 저장하지 않습니다. 로컬 Java 17·Caffeine 3.2.4 환경에서 10만 항목을 적재한 뒤 측정한 캐시 객체 그래프는 약 13.45MiB로, 힙 상한 550MiB의 약 2.44%였습니다(공용 스레드풀 제외). Micrometer로 캐시 적중·누락·크기·자동 제거 횟수를 관측합니다.</li><li><strong class="item-label">첫 요청 비용:</strong> ID 변환 서비스의 읽기 트랜잭션을 제거했습니다. 캐시가 비어도 자동 커밋 SELECT 한 문장으로 조회합니다. JWT에 내부 ID를 넣는 방법은 기존 Claim 계약과 충돌해 제외했습니다.</li><li><strong class="item-label">회원 상태 확인:</strong> 캐시는 ID 매핑만 보관합니다. 내 정보 조회는 계속 DB에서 회원 정보를 읽고 정지·탈퇴 상태를 확인합니다.</li></ul>
-<h4 class="block-label">검증</h4><p> PostgreSQL 로그와 pg_stat_statements로 트랜잭션 경계·문장 수를 확인하고, netem 지연 전후 응답시간 차이로 DB 왕복 수를 추정했습니다. 캐시 적중 경로에서는 ID 변환 SELECT가 사라졌고, 누락 경로에서는 별도 BEGIN·COMMIT 없이 SELECT 한 문장만 실행됐습니다.</p>
-<h4 class="block-label">결과</h4><p class="result-context">(GET /api/v1/users/me, 같은 날 전후 교대 측정)</p>
-<div class="result-charts">
-<figure class="result-chart result-chart--featured" aria-labelledby="grab-result-throughput-title" data-scale-max="1600" style="--grid-steps:4">
-<figcaption class="result-chart-heading"><span><strong id="grab-result-throughput-title">내 정보 조회 처리량</strong><span class="result-chart-context">VU 1600 · 단위: 건/초</span></span><span class="result-direction">높을수록 좋음</span></figcaption>
-<div class="result-plot">
-<div class="result-row result-row--before" data-min="763.8" data-max="769.1" style="--bar-start:47.737500%;--bar-end:48.068750%;--bar-range:0.331250%"><div class="result-row-label"><span>개선 전</span><strong>763.8~769.1건/초</strong></div><div class="result-track" aria-hidden="true"><span class="result-bar"></span><span class="result-range"></span><span class="result-end"></span></div></div>
-<div class="result-row result-row--after" data-min="1490.3" data-max="1504.1" style="--bar-start:93.143750%;--bar-end:94.006250%;--bar-range:0.862500%"><div class="result-row-label"><span>개선 후</span><strong>1,490.3~1,504.1건/초</strong></div><div class="result-track" aria-hidden="true"><span class="result-bar"></span><span class="result-range"></span><span class="result-end"></span></div></div>
-<div class="result-axis" aria-hidden="true"><span style="--tick:0.0000%">0</span><span style="--tick:25.0000%">400</span><span style="--tick:50.0000%">800</span><span style="--tick:75.0000%">1,200</span><span style="--tick:100.0000%">1,600건/초</span></div>
-</div>
-
-</figure>
-<figure class="result-chart" aria-labelledby="grab-result-db-roundtrips-title" data-scale-max="6" style="--grid-steps:3">
-<figcaption class="result-chart-heading"><span><strong id="grab-result-db-roundtrips-title">요청당 추정 DB 왕복</strong><span class="result-chart-context">단위: 회</span></span><span class="result-direction">낮을수록 좋음</span></figcaption>
-<div class="result-plot">
-<div class="result-row result-row--before" data-min="4.07" data-max="4.07" style="--bar-start:67.833333%;--bar-end:67.833333%;--bar-range:0.000000%"><div class="result-row-label"><span>개선 전</span><strong>4.07회</strong></div><div class="result-track" aria-hidden="true"><span class="result-bar"></span><span class="result-end"></span></div></div>
-<div class="result-row result-row--after" data-min="2.01" data-max="2.01" style="--bar-start:33.500000%;--bar-end:33.500000%;--bar-range:0.000000%"><div class="result-row-label"><span>개선 후</span><strong>2.01회</strong></div><div class="result-track" aria-hidden="true"><span class="result-bar"></span><span class="result-end"></span></div></div>
-<div class="result-axis" aria-hidden="true"><span style="--tick:0.0000%">0</span><span style="--tick:33.3333%">2</span><span style="--tick:66.6667%">4</span><span style="--tick:100.0000%">6회</span></div>
-</div>
-<p class="result-chart-footnote">요청당 트랜잭션: 약 2개 → 약 1개. 개선 후 DB 왕복·트랜잭션 수는 회원 ID가 캐시에 이미 저장된 요청 기준입니다.</p>
-</figure>
-<figure class="result-chart" aria-labelledby="grab-result-latency-median-title" data-scale-max="20" style="--grid-steps:4">
-<figcaption class="result-chart-heading"><span><strong id="grab-result-latency-median-title">응답시간 중앙값</strong><span class="result-chart-context">VU 25 · 단위: ms</span></span><span class="result-direction">낮을수록 좋음</span></figcaption>
-<div class="result-plot">
-<div class="result-row result-row--before" data-min="18.4" data-max="18.7" style="--bar-start:92.000000%;--bar-end:93.500000%;--bar-range:1.500000%"><div class="result-row-label"><span>개선 전</span><strong>18.4~18.7ms</strong></div><div class="result-track" aria-hidden="true"><span class="result-bar"></span><span class="result-range"></span><span class="result-end"></span></div></div>
-<div class="result-row result-row--after" data-min="12" data-max="12.3" style="--bar-start:60.000000%;--bar-end:61.500000%;--bar-range:1.500000%"><div class="result-row-label"><span>개선 후</span><strong>12.0~12.3ms</strong></div><div class="result-track" aria-hidden="true"><span class="result-bar"></span><span class="result-range"></span><span class="result-end"></span></div></div>
-<div class="result-axis" aria-hidden="true"><span style="--tick:0.0000%">0</span><span style="--tick:25.0000%">5</span><span style="--tick:50.0000%">10</span><span style="--tick:75.0000%">15</span><span style="--tick:100.0000%">20ms</span></div>
-</div>
-
-</figure>
-<figure class="result-chart" aria-labelledby="grab-result-latency-p95-title" data-scale-max="150" style="--grid-steps:3">
-<figcaption class="result-chart-heading"><span><strong id="grab-result-latency-p95-title">응답시간 p95</strong><span class="result-chart-context">VU 800 · 단위: ms</span></span><span class="result-direction">낮을수록 좋음</span></figcaption>
-<div class="result-plot">
-<div class="result-row result-row--before" data-min="126.2" data-max="141.4" style="--bar-start:84.133333%;--bar-end:94.266667%;--bar-range:10.133333%"><div class="result-row-label"><span>개선 전</span><strong>126.2~141.4ms</strong></div><div class="result-track" aria-hidden="true"><span class="result-bar"></span><span class="result-range"></span><span class="result-end"></span></div></div>
-<div class="result-row result-row--after" data-min="14.1" data-max="16.7" style="--bar-start:9.400000%;--bar-end:11.133333%;--bar-range:1.733333%"><div class="result-row-label"><span>개선 후</span><strong>14.1~16.7ms</strong></div><div class="result-track" aria-hidden="true"><span class="result-bar"></span><span class="result-range"></span><span class="result-end"></span></div></div>
-<div class="result-axis" aria-hidden="true"><span style="--tick:0.0000%">0</span><span style="--tick:33.3333%">50</span><span style="--tick:66.6667%">100</span><span style="--tick:100.0000%">150ms</span></div>
-</div>
-
-</figure>
-<figure class="result-chart" aria-labelledby="grab-result-connection-wait-title" data-scale-max="30" style="--grid-steps:3">
+<h4 class="block-label">해결</h4>
+<p><strong>반복 조회 제거:</strong> 변경되지 않는 publicId → userId 매핑을 Caffeine 로컬 메모리에 저장했습니다. 적중하면 ID 변환을 위한 DB 조회와 연결 대여가 사라집니다. 원격 캐시의 네트워크 왕복도 추가하지 않습니다.</p>
+<p><strong>캐시 누락 비용 축소:</strong> ID 변환 서비스의 별도 읽기 트랜잭션을 제거했습니다. 캐시에 없어도 자동 커밋 SELECT 한 문장으로 ID를 조회합니다.</p>
+<div class="table-wrapper"><table><caption>내 정보 조회 요청의 처리 흐름</caption><thead><tr><th scope="col">경로</th><th scope="col">ID 변환</th><th scope="col">회원 정보 조회</th></tr></thead><tbody><tr><th scope="row">개선 전</th><td>별도 읽기 트랜잭션으로 DB 조회</td><td>별도 트랜잭션으로 DB 조회</td></tr><tr><th scope="row">개선 후 · 캐시 적중</th><td>로컬 캐시에서 ID 확인</td><td>DB 조회 유지</td></tr><tr><th scope="row">개선 후 · 캐시 누락</th><td>자동 커밋 SELECT 한 문장</td><td>DB 조회 유지</td></tr></tbody></table></div>
+<p>캐시는 ID 매핑만 보관합니다. 내 정보와 정지·탈퇴 상태는 계속 DB에서 확인합니다.</p>
+<h4 class="block-label">결과</h4>
+<p>VU 800에서 DB 연결 대기가 줄었고, VU 1600에서는 처리량이 약 1.95배 높아졌습니다.</p>
+<div class="result-charts"><figure class="result-chart" aria-labelledby="grab-result-connection-wait-title" data-scale-max="30" style="--grid-steps:3">
 <figcaption class="result-chart-heading"><span><strong id="grab-result-connection-wait-title">커넥션 획득 평균 시간</strong><span class="result-chart-context">VU 800 · 단위: ms</span></span><span class="result-direction">낮을수록 좋음</span></figcaption>
 <div class="result-plot">
 <div class="result-row result-row--before" data-min="24.78" data-max="27.82" style="--bar-start:82.600000%;--bar-end:92.733333%;--bar-range:10.133333%"><div class="result-row-label"><span>개선 전</span><strong>24.78~27.82ms</strong></div><div class="result-track" aria-hidden="true"><span class="result-bar"></span><span class="result-range"></span><span class="result-end"></span></div></div>
@@ -128,21 +94,26 @@
 </div>
 
 </figure>
+<figure class="result-chart" aria-labelledby="grab-result-throughput-title" data-scale-max="1600" style="--grid-steps:4">
+<figcaption class="result-chart-heading"><span><strong id="grab-result-throughput-title">내 정보 조회 처리량</strong><span class="result-chart-context">VU 1600 · 단위: 건/초</span></span><span class="result-direction">높을수록 좋음</span></figcaption>
+<div class="result-plot">
+<div class="result-row result-row--before" data-min="763.8" data-max="769.1" style="--bar-start:47.737500%;--bar-end:48.068750%;--bar-range:0.331250%"><div class="result-row-label"><span>개선 전</span><strong>763.8~769.1건/초</strong></div><div class="result-track" aria-hidden="true"><span class="result-bar"></span><span class="result-range"></span><span class="result-end"></span></div></div>
+<div class="result-row result-row--after" data-min="1490.3" data-max="1504.1" style="--bar-start:93.143750%;--bar-end:94.006250%;--bar-range:0.862500%"><div class="result-row-label"><span>개선 후</span><strong>1,490.3~1,504.1건/초</strong></div><div class="result-track" aria-hidden="true"><span class="result-bar"></span><span class="result-range"></span><span class="result-end"></span></div></div>
+<div class="result-axis" aria-hidden="true"><span style="--tick:0.0000%">0</span><span style="--tick:25.0000%">400</span><span style="--tick:50.0000%">800</span><span style="--tick:75.0000%">1,200</span><span style="--tick:100.0000%">1,600건/초</span></div>
 </div>
-<p class="result-chart-note">응답시간·처리량·DB 연결 획득 시간은 각 조건을 두 번 측정한 값의 범위입니다. 빗금은 두 측정값 사이를 나타냅니다. 모든 축은 0에서 시작하며 지표별 눈금은 다릅니다.</p><aside class="reading-note"><h4 class="block-label">측정 조건</h4>
-<p><strong>측정 대상:</strong> 로그인한 사용자의 내 정보 조회 API(GET /api/v1/users/me)를 비교했습니다.</p>
-<p><strong>실행 환경:</strong> 로컬 Docker에서 백엔드는 CPU 2개·메모리 1GiB(힙 550MiB), DB는 CPU 1개·메모리 512MiB로 제한했습니다. 백엔드가 사용할 수 있는 DB 연결은 최대 10개로 설정했습니다.</p>
-<p><strong>DB 통신 지연:</strong> DB와 통신할 때 발생하는 네트워크 비용을 반영하기 위해 netem으로 약 3ms의 왕복 지연을 적용했습니다.</p>
-<p><strong>요청 방식:</strong> 동시에 요청을 반복하는 가상 사용자(VU)를 25명부터 1,600명까지 늘렸습니다. 각 단계는 60초간 실행했고, 각 사용자는 응답을 받은 뒤 1초 쉬고 다음 요청을 보냈습니다. 테스트 계정은 800개이며, 가상 사용자가 800명을 넘는 단계에서는 계정을 공유했습니다.</p>
-<p><strong>비교 방법:</strong> 같은 날 같은 환경에서 개선 전 → 개선 후 → 개선 전 → 개선 후 순서로 실행해, 각각 두 번 측정했습니다.</p>
-</aside>
-<p><strong>검증 결과:</strong> 개선 후 교대 측정의 캐시 누락 비율은 0.32%였고, 네 실행 모두 요청 실패·401·커넥션 타임아웃은 0건이었습니다.</p>
-<ul class="detail-list"><li><strong class="item-label">해석:</strong> 반복 ID 조회를 제거해 커넥션 점유와 대기를 줄였습니다. 낮은 부하에서 줄어든 중앙값 약 6.4ms도 제거한 DB 왕복 약 2회와 맞았습니다. 위 성과는 캐시 도입과 조회 트랜잭션 제거를 함께 적용한 결과입니다.</li></ul>
-<h4 class="block-label">설계 회고</h4><p>이번 개선은 기존 JWT의 publicId와 내부 userId를 분리한 구조를 유지하면서 반복 조회 비용을 줄였습니다. 현재 구조를 돌아보면, 자체 발급 JWT에 내부 userId를 담아 ID 변환과 매핑 캐시 자체를 없애는 대안도 검토할 필요가 있습니다. 내부 PK 비노출 정책을 조정해야 하지만, 서비스가 사용하는 식별자와 인증 정보를 일치시켜 요청 처리와 유지보수를 단순화할 수 있습니다.</p>
-<aside class="reading-note"><h4 class="block-label">남은 과제</h4><p>약 1,500건/초는 이번 범위의 최고 측정 처리량이며, 개선 후 처리량 한계는 더 높은 부하에서 확인해야 합니다.</p>
-<p>캐시는 인스턴스마다 따로 채워지므로 재기동·첫 요청·캐시 항목 자동 제거 이후의 효과는 접속 패턴에 따라 달라집니다.</p>
-<p>같은 키의 동시 누락은 하나로 합치지 않아 중복 DB 조회가 가능하며, 회원 행 삭제나 ID 변경 정책을 도입하면 무효화 정책도 재검토해야 합니다.</p>
-</aside>
+
+</figure></div><p class="result-chart-note">빗금은 두 측정값 사이의 범위입니다. 모든 축은 0에서 시작하며 지표별 눈금은 다릅니다.</p>
+<p>각 부하 조건에서 두 번 측정한 값의 범위이며, 두 지표의 VU는 다릅니다.</p>
+<p class="scope-note">로컬 Docker · DB 왕복 지연 약 3ms · 연결 풀 10개 · 계정 800개 · 개선 전후 각 2회 교대 측정. 캐시와 조회 트랜잭션 조정을 함께 적용한 결과입니다.</p>
+<div class="table-wrapper"><table><caption>보조 지표</caption><thead><tr><th scope="col">지표·조건</th><th scope="col">개선 전</th><th scope="col">개선 후</th></tr></thead><tbody><tr><th scope="row">요청당 추정 DB 왕복</th><td>4.07회</td><td>2.01회</td></tr><tr><th scope="row">요청당 트랜잭션</th><td>약 2개</td><td>약 1개</td></tr><tr><th scope="row">응답시간 중앙값 · VU 25</th><td>18.4~18.7ms</td><td>12.0~12.3ms</td></tr><tr><th scope="row">응답시간 p95 · VU 800</th><td>126.2~141.4ms</td><td>14.1~16.7ms</td></tr></tbody></table></div>
+<p>개선 후 DB 왕복·트랜잭션 수는 캐시 예열 기준입니다. DB 왕복은 SELECT 횟수와 다르며 트랜잭션 시작·종료 통신도 포함합니다. netem 지연 전후 응답시간 차이로 추정한 값입니다.</p>
+<p>개선 후 교대 측정의 캐시 누락 비율은 0.32%였고, 네 실행 모두 요청 실패·401·커넥션 타임아웃은 0건이었습니다. 낮은 부하의 중앙값 감소 약 6.4ms도 제거한 DB 왕복 약 2회와 맞았습니다.</p>
+<h4 class="block-label">캐시 정책과 제약</h4>
+<div class="table-wrapper"><table><caption>캐시 정책과 비용</caption><thead><tr><th scope="col">항목</th><th scope="col">정책·확인 결과</th></tr></thead><tbody><tr><th scope="row">저장 대상</th><td>변경되지 않는 ID 매핑만 저장하며, 없는 회원은 저장하지 않습니다.</td></tr><tr><th scope="row">만료·무효화</th><td>탈퇴 시에도 회원 행과 ID 매핑을 유지하는 정책에 맞춰 TTL·명시적 무효화를 생략했습니다.</td></tr><tr><th scope="row">용량·메모리</th><td>최대 10만 항목. 로컬 Java 17·Caffeine 3.2.4에서 10만 항목의 캐시 객체 그래프는 약 13.45MiB로, 힙 550MiB의 약 2.44%였습니다(공용 스레드풀 제외).</td></tr><tr><th scope="row">관측</th><td>Micrometer로 적중·누락·크기·자동 제거 횟수를 관측합니다.</td></tr></tbody></table></div>
+<p>캐시는 인스턴스별로 채워지므로 재기동·첫 요청·항목 자동 제거 이후의 효과는 접속 패턴에 따라 달라집니다. 같은 키의 동시 누락은 합치지 않아 중복 DB 조회가 가능합니다.</p>
+<p>회원 행 삭제나 ID 변경 정책을 도입하면 무효화 정책을 재검토해야 합니다. 약 1,500건/초는 이번 범위의 최고 측정 처리량이며, 개선 후 처리량 한계는 더 높은 부하에서 확인해야 합니다.</p>
+<h4 class="block-label">설계 회고</h4>
+<p>이번에는 기존 JWT의 publicId와 내부 userId를 분리한 계약을 유지하면서 반복 조회 비용을 줄였습니다. 사후 대안으로는 자체 발급 JWT에 내부 userId를 담아 ID 변환과 매핑 캐시를 없애는 방법을 검토할 수 있습니다. 내부 PK 비노출 정책과 기존 Claim 계약을 조정해야 하지만, 요청 처리와 유지보수를 단순화할 수 있습니다.</p>
 <footer class="sources"><h4>근거 자료</h4><div class="source-links"><a href="https://github.com/prgrms-aibe-devcourse/AIBE7_FinalProject_Team3/blob/7c2e51b84c45d4d31eea2e7549907d40416fc323/Backend/src/main/java/org/example/grab/domain/user/service/UserIdLookupService.java">UserIdLookupService</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7_FinalProject_Team3/blob/7c2e51b84c45d4d31eea2e7549907d40416fc323/Backend/src/main/java/org/example/grab/domain/user/support/UserIdCacheConfig.java">캐시 설정</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7_FinalProject_Team3/blob/7c2e51b84c45d4d31eea2e7549907d40416fc323/Backend/src/test/java/org/example/grab/domain/user/service/UserIdLookupServiceTest.java">캐시 테스트</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7_FinalProject_Team3/blob/7c2e51b84c45d4d31eea2e7549907d40416fc323/Backend/k6/user-id-lookup/result.md">측정 결과·재현 절차</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7_FinalProject_Team3/pull/223">기준선 PR #223</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7_FinalProject_Team3/pull/226">개선 PR #226</a></div></footer>
 </section>
 
@@ -199,7 +170,7 @@
 <div class="fact-row"><dt>기술</dt><dd><ul class="tech-list" aria-label="사용 기술"><li>Java 17</li><li>Spring Boot 4</li><li>Spring Security</li><li>JPA</li><li>PostgreSQL (PostGIS, pgvector)</li><li>Valkey</li><li>WebSocket(STOMP)</li><li>Spring AI</li><li>Docker</li></ul></dd></div>
 <div class="fact-row"><dt>저장소</dt><dd><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04">GitHub</a></dd></div>
 </dl>
-<p class="baseline-note">팀 프로젝트의 구현 설명은 기준 커밋 <code>310120e</code>를 따릅니다. 프로젝트 종료 후 추가한 2026-11-05 검증은 개인 저장소의 <code>ee7d2ba</code>를 기준으로 별도 표기했습니다. 후보 선정은 본인 구현 시점(PR #55)과 후속 팀 변경을 구분했습니다.</p>
+<p class="baseline-note">팀 프로젝트의 구현 설명은 기준 커밋 <code>310120e</code>를 따릅니다. 프로젝트 종료 후 추가한 검증은 개인 저장소의 <code>ee7d2ba</code>를 기준으로 별도 표기했습니다. 후보 선정은 본인 구현 시점(PR #55)과 후속 팀 변경을 구분했습니다.</p>
 <h4 id="majuhankki-architecture-title" class="block-label">시스템 아키텍처</h4>
 <figure class="architecture-figure" aria-labelledby="majuhankki-architecture-title">
 <div class="architecture-preview"><img src="assets/majuhankki-architecture.svg" alt="브라우저가 REST와 SockJS·STOMP로 Render의 Spring Boot에 연결되며, 백엔드는 PostgreSQL·Valkey·Supabase Storage와 Kakao·Gemini 등 외부 서비스·검증 도구에 연결됩니다." width="1280" height="720" decoding="async"></div>
@@ -219,7 +190,7 @@
 <p>한 사용자가 매칭 제안을 수락하는 순간, 상대방이 거절하거나 대기를 취소할 수 있습니다. 응답 기한인 180초(3분)가 끝날 무렵에는 수락과 서버의 만료 처리가 겹칠 수도 있습니다. 각 작업이 서로의 처리 결과를 확인하지 않고 저장하면 취소한 제안이 매칭으로 확정되거나, 같은 제안에서 매칭이 두 번 만들어질 수 있습니다. 또한 같은 요청이 포함된 두 제안이 동시에 확정되면 한 사람이 두 매칭에 묶일 위험이 있습니다. 실제로 겪은 장애가 아니라, 설계 단계에서 예상하고 대비한 상황입니다.</p>
 <h4 class="block-label">설계</h4>
 <ul class="detail-list">
-<li><strong class="item-label">잠금 순서 통일:</strong> 모든 확정 경로가 제안 행을 먼저 잠그고, 두 요청 행을 ID 오름차순으로 <code>PESSIMISTIC_WRITE</code> 잠급니다. 요청에서 출발하는 대기 취소도 제안 경로로 넘겨 같은 순서를 따릅니다. 잠근 뒤에는 엔티티를 다시 읽어 최신 상태로 판정합니다.</li>
+<li><strong class="item-label">잠금 순서 통일:</strong> 모든 확정 경로가 제안 행을 먼저 잠그고, 두 요청 행을 ID 오름차순으로 <code>PESSIMISTIC_WRITE</code> 잠급니다. 후보 제안 생성 시에는 두 요청을 ID 오름차순으로 잠급니다. 요청에서 출발하는 대기 취소도 제안이 있으면 제안 경로로 넘겨 같은 순서를 따릅니다. 잠근 뒤에는 엔티티를 다시 읽어 최신 상태로 판정합니다.</li>
 <li><strong class="item-label">한 트랜잭션과 DB 제약:</strong> 양쪽이 수락하면 매칭, 참여자 2명, 채팅방을 한 트랜잭션에서 만듭니다. 매칭 테이블에는 요청 쌍과 각 요청에 UNIQUE 제약을 두었습니다.</li>
 <li><strong class="item-label">충돌 응답과 화면 복구:</strong> 같은 결정을 다시 보내면 기존 결과를 돌려줍니다. 이미 종료·만료된 제안이거나 잠금·제약 충돌이 나면 409로 응답하고, 화면은 현재 제안을 닫은 뒤 요청·제안·최근 결과를 다시 조회해 서버 상태에 맞춥니다.</li>
 </ul>
@@ -241,28 +212,23 @@
 <p><strong>0건</strong><span>중복 매칭 · 상태 불일치</span></p>
 </div>
 <p>프로젝트 종료 후 실제 PostgreSQL에서 양쪽 동시 수락, 동일 수락 재시도, 하나의 요청을 공유하는 경쟁 제안, 수락과 거절·취소·만료의 경합 등 6종 시나리오를 각 100회 검증했습니다. 총 600회에서 중복 매칭·상태 불일치·데드락·타임아웃과 예상하지 못한 작업 오류는 관측되지 않았습니다.</p>
-<p>별도의 잠금 제거 실험에서는 제안 잠금을 제거하면 사용자 결정이 유실됐고, 요청 잠금까지 제거하면 중복 매칭 저장 시도가 발생해 UNIQUE 제약이 이를 거부했습니다. 이를 통해 상태 전이를 보호하는 잠금과 중복 저장을 거부하는 DB 제약의 역할을 확인했습니다.</p>
-<h4 class="block-label">검증 범위와 한계</h4>
-<p>로컬 PostgreSQL의 독립 트랜잭션 두 개를 경쟁시킨 검증이며, Valkey·WebSocket은 mock을 사용했습니다. HTTP 409 응답·화면 갱신은 검증하지 않았고, 수락·만료 경합은 이미 기한이 지난 제안에서 확인했습니다. 잠금 대기 시간 상한(lock timeout)을 설정하지 않아, 장기 트랜잭션이 있을 때 대기가 길어질 수 있습니다. 대기 상한과 실패 응답 정책은 다음 개선 과제입니다.</p>
+<p>별도의 잠금 제거 실험에서 제안 잠금을 제거하면 사용자 결정이 유실됐고, 요청 잠금까지 제거하면 중복 매칭 저장 시도를 UNIQUE 제약이 거부했습니다. 상태 전이를 보호하는 잠금과 중복 저장을 거부하는 DB 제약의 역할을 확인했습니다.</p>
+<h4 class="block-label">검증 범위</h4>
+<p>로컬 PostgreSQL의 독립 트랜잭션 두 개를 경쟁시킨 검증이며, Valkey·WebSocket은 mock을 사용했습니다. HTTP 409 응답·화면 갱신은 검증하지 않았고, 수락·만료 경합은 이미 기한이 지난 제안에서 확인했습니다.</p>
 <p>검증 자료: <a href="https://github.com/ImJhoon/majuhankki/blob/ee7d2ba113e892bb92dd693223dcfc58d3acb95b/performance/%EB%A7%A4%EC%B9%AD_%EC%8B%A0%EB%A2%B0%EC%84%B1_%EA%B2%80%EC%A6%9D_%EA%B2%B0%EA%B3%BC.md">측정 보고서</a>, <a href="https://github.com/ImJhoon/majuhankki/blob/ee7d2ba113e892bb92dd693223dcfc58d3acb95b/src/test/java/org/example/project2/domain/matching/service/proposal/MatchProposalConcurrencyIntegrationTest.java">600회 동시성 테스트</a>, <a href="https://github.com/ImJhoon/majuhankki/blob/ee7d2ba113e892bb92dd693223dcfc58d3acb95b/performance/run-reliability.ps1">실행 스크립트</a></p>
 <footer class="sources"><h4>근거 자료</h4><div class="source-links"><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/blob/310120e7ba6de85c372a028935fa2b07c1621c94/src/main/java/org/example/project2/domain/matching/service/proposal/MatchProposalLifecycleService.java">MatchProposalLifecycleService</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/blob/310120e7ba6de85c372a028935fa2b07c1621c94/src/main/java/org/example/project2/domain/matching/service/request/RealtimeMatchRequestService.java">요청 잠금·취소 경로</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/blob/310120e7ba6de85c372a028935fa2b07c1621c94/src/main/java/org/example/project2/domain/matching/entity/Match.java">DB 제약</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/blob/310120e7ba6de85c372a028935fa2b07c1621c94/src/main/java/org/example/project2/domain/matching/service/proposal/MatchProposalInteractionService.java">충돌 응답 변환</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/blob/310120e7ba6de85c372a028935fa2b07c1621c94/frontend/src/pages/matching-request.js#L592-L634">409 처리 화면</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/blob/310120e7ba6de85c372a028935fa2b07c1621c94/src/test/java/org/example/project2/domain/matching/service/proposal/MatchProposalConcurrencyIntegrationTest.java">동시성 통합 테스트</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/pull/46">PR #46</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/pull/50">PR #50</a></div></footer>
 </section>
 <section id="majuhankki-waiting-reconciliation" class="document-section case-study" aria-labelledby="majuhankki-waiting-reconciliation-title"><header class="section-header"><p class="section-kicker">핵심 사례 02</p>
 <h3 id="majuhankki-waiting-reconciliation-title">DB를 기준으로 Valkey 대기 상태를 보정</h3></header>
-<h4 class="block-label">문제와 제약</h4>
-<p>DB에 요청이 저장되어도 Valkey 등록이 누락되거나, DB에서 매칭이 확정되어도 대기 키 삭제가 실패할 수 있습니다. PostgreSQL 트랜잭션만으로 Valkey 쓰기까지 함께 커밋할 수 없으므로, 어느 상태를 기준으로 복구할지와 실패 시 처리 순서를 정해야 합니다.</p>
-<h4 class="block-label">선택 이유 (사후 비교 분석)</h4>
-<p>요청·제안·매칭은 채팅방과 후기가 참조하는 기록이며, 사례 ①의 행 잠금과 트랜잭션으로 상태 전이를 보호합니다. 반면 Valkey 대기 키는 TTL로 사라지는 것을 전제로 둔 값입니다. 그래서 두 저장소가 어긋나면 PostgreSQL을 기준으로 Valkey를 맞춥니다. 잠시 어긋날 수 있다는 비용은 남기고, 보정 작업으로 그 시간을 줄이는 구조입니다.</p>
-<h4 class="block-label">설계와 구현</h4>
-<ul class="detail-list">
-<li><strong class="item-label">역할 분리:</strong> PostgreSQL은 요청·제안·매칭을 보존하고, Valkey는 사용자별 중복 진입 방지와 TTL 5분의 대기 상태를 맡습니다.</li>
-<li><strong class="item-label">최초 등록과 롤백 보상:</strong> <code>SET NX</code>와 예약 토큰으로 사용자 키를 선점한 뒤 DB에 요청을 저장하고, DB 커밋 전에 Lua로 대기 키와 위치 등록을 함께 활성화합니다. DB가 롤백되면 요청 ID가 일치하는 키만 정리하고, 예약 해제도 토큰이 같을 때만 수행해 다른 요청의 키를 지우지 않습니다.</li>
-<li><strong class="item-label">커밋 후 반영:</strong> 제안 생성·확정·취소·대기 복귀에 따른 Valkey 갱신과 매칭 결과 WebSocket 알림은 DB 커밋 뒤에 수행합니다. 이 단계에서 Valkey 반영이 실패해도 이미 커밋된 DB 상태는 되돌리지 않습니다.</li>
-<li><strong class="item-label">대기 요청 보정:</strong> 5초 간격의 작업이 DB의 <code>WAITING</code> 요청을 100건씩 순회합니다. 요청마다 별도 트랜잭션에서 행을 잠근 뒤 대기 키와 남은 유효 시간에 따라 처리합니다.</li>
-</ul>
+<h4 class="block-label">문제: 기다리는 사용자가 매칭 후보에서 누락</h4>
+<p>사용자가 매칭을 신청하면 PostgreSQL에 요청을 저장하고, Valkey에 후보 탐색에 사용할 대기 정보를 등록합니다. Valkey의 정보만 사라지면 DB에는 대기 요청이 남아 있어도 다른 사용자의 매칭 후보로 선택되지 않을 수 있습니다.</p>
+<h4 class="block-label">복구 기준: PostgreSQL의 요청 기록</h4>
+<p>PostgreSQL과 Valkey는 하나의 트랜잭션으로 함께 커밋할 수 없어 상태가 어긋날 수 있습니다. 요청·제안·매칭 기록을 보존하는 PostgreSQL을 기준으로, 누락된 Valkey 대기 정보를 맞추는 구조입니다.</p>
+<h4 class="block-label">해결: 남은 대기 시간에 따라 복구 또는 만료</h4>
+<p>보정 대상은 DB에 대기 중(WAITING)으로 남은 요청입니다. Valkey 대기 정보와 DB에 기록된 남은 대기 시간을 확인해 복구하거나 만료 처리합니다.</p>
 <figure class="recovery-flow" aria-labelledby="recovery-flow-title">
 <figcaption id="recovery-flow-title">대기 요청 하나를 확인할 때의 복구 판단</figcaption>
-<p class="recovery-flow-context">대기 유효 시간은 매칭 상대를 기다릴 수 있는 5분입니다. PostgreSQL에 기록된 시각을 기준으로 남은 시간을 계산하며, 복구 시 5분을 새로 부여하지 않습니다.</p>
+
 <p class="recovery-source">PostgreSQL의 <code>WAITING</code> 요청 확인 → Valkey 대기 키 조회</p>
 <ul class="recovery-decisions">
 <li><span class="recovery-condition">Valkey 조회 실패</span><span class="recovery-arrow" aria-hidden="true">→</span><strong>DB 상태 유지<small>다음 순회에서 재시도</small></strong></li>
@@ -270,8 +236,10 @@
 <li class="recovery-decision-restore"><span class="recovery-condition">키 누락 · 대기 유효 시간 내</span><span class="recovery-arrow" aria-hidden="true">→</span><strong>남은 TTL로 복구<small>대기 키·위치 등록</small></strong></li>
 <li><span class="recovery-condition">키 누락 · 대기 유효 시간 초과</span><span class="recovery-arrow" aria-hidden="true">→</span><strong>DB 요청 만료<small>Valkey 정리</small></strong></li>
 </ul>
-</figure>
-<h4 class="block-label">검증과 결과 (프로젝트 종료 후)</h4>
+</figure><p><strong>대기 유효 시간은 5분입니다. 복구할 때 5분을 새로 주지 않고, PostgreSQL에 기록된 원래 만료 시각을 유지합니다.</strong></p>
+<p>5초 간격의 보정 작업이 대기 요청을 100건씩 순회하며, 요청마다 별도 트랜잭션에서 행을 잠그고 처리합니다. 실제 복구 시간은 순회량과 장애 지속 시간에 따라 달라집니다.</p>
+<h4 class="block-label">검증 결과: Valkey 중단 후 대기 정보 복구</h4>
+<p>프로젝트 종료 후 대기 요청 205건을 만든 뒤 Valkey 컨테이너를 중단했다가 재시작했습니다. 장애 중에는 205건의 DB 상태·수정 시각을 유지했고, 재시작 후 대기 시간이 남은 102건은 복구하고 시간이 지난 103건은 만료 처리했습니다. 미처리 요청은 0건이었습니다.</p>
 <figure class="recovery-result" aria-labelledby="recovery-result-title" aria-describedby="recovery-result-scope">
 <figcaption id="recovery-result-title">Valkey 중단·재시작 시나리오</figcaption>
 <div class="recovery-outage"><span class="recovery-stage">01 · 장애 중</span><strong>대기 요청 205건의 DB 상태 유지</strong><span>조회 실패 시 변경을 보류해 DB 상태·수정 시각 보존</span></div>
@@ -282,14 +250,9 @@
 <div class="recovery-bar-expired" style="flex:103"><strong>103건 만료</strong><span>대기 유효 시간 초과</span></div>
 </div></div>
 <p id="recovery-result-scope" class="recovery-result-scope">로컬 Docker의 실제 PostgreSQL·Valkey 사용 · 보정 메서드 직접 호출 · 해당 시나리오 1회 검증</p>
-</figure>
-<p>장애 중에는 DB 상태를 유지하고, 재시작 후에는 남은 대기 유효 시간에 따라 <strong>102건을 복구하고 103건을 만료 처리</strong>했습니다. 별도 반복 보정 실험에서도 기존 만료 시각과 DB 수정 시각이 유지됐습니다.</p>
-<p>추가로 대기 키 삭제 시 <strong>205건 복구</strong>, 대기 유효 시간 초과 시 <strong>205건 만료</strong>를 각각 확인했습니다.</p>
-<p><strong>검증 범위:</strong> 로컬 Docker의 실제 PostgreSQL·Valkey에서 시나리오별 1회 검증했습니다. 보정 메서드를 직접 호출했으며, 운영 환경의 복구 시간과 WebSocket 알림 전달은 검증하지 않았습니다. <a href="https://github.com/ImJhoon/majuhankki/blob/ee7d2ba113e892bb92dd693223dcfc58d3acb95b/performance/%EB%A7%A4%EC%B9%AD_%EC%8B%A0%EB%A2%B0%EC%84%B1_%EA%B2%80%EC%A6%9D_%EA%B2%B0%EA%B3%BC.md">상세 검증 조건</a></p>
-<p>최신 검증 근거: <a href="https://github.com/ImJhoon/majuhankki/blob/ee7d2ba113e892bb92dd693223dcfc58d3acb95b/performance/%EB%A7%A4%EC%B9%AD_%EC%8B%A0%EB%A2%B0%EC%84%B1_%EA%B2%80%EC%A6%9D_%EA%B2%B0%EA%B3%BC.md">측정 보고서</a>, <a href="https://github.com/ImJhoon/majuhankki/blob/ee7d2ba113e892bb92dd693223dcfc58d3acb95b/src/test/java/org/example/project2/domain/matching/service/request/RealtimeMatchWaitingRecoveryIntegrationTest.java">실제 Valkey 복구 테스트</a>, <a href="https://github.com/ImJhoon/majuhankki/blob/ee7d2ba113e892bb92dd693223dcfc58d3acb95b/performance/run-reliability.ps1">실행 스크립트</a></p>
-<h4 class="block-label">한계와 다음 단계</h4>
-<p>두 저장소를 함께 커밋하지 않으므로 일시적인 불일치는 남고, 순회량과 장애 지속 시간에 따라 복구가 5초보다 늦어질 수 있습니다. 보정 대상은 <code>WAITING</code> 요청의 누락된 키입니다. 종료된 요청의 잔여 키는 TTL과 만료된 위치 등록 정리에 맡기며, WebSocket 알림 유실은 보정 범위에 포함되지 않습니다.</p>
-<footer class="sources"><h4>근거 자료</h4><div class="source-links"><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/blob/310120e7ba6de85c372a028935fa2b07c1621c94/src/main/java/org/example/project2/domain/matching/service/request/RealtimeMatchRequestService.java">최초 등록·롤백 보상</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/blob/310120e7ba6de85c372a028935fa2b07c1621c94/src/main/java/org/example/project2/domain/matching/repository/RedisRealtimeMatchWaitingStore.java">Valkey 대기 저장소·Lua</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/blob/310120e7ba6de85c372a028935fa2b07c1621c94/src/main/java/org/example/project2/domain/matching/service/request/RealtimeMatchRedisLifecycleService.java">커밋 후 반영</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/blob/310120e7ba6de85c372a028935fa2b07c1621c94/src/main/java/org/example/project2/domain/matching/service/request/RealtimeMatchWaitingReconciliationService.java">보정 스케줄러</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/blob/310120e7ba6de85c372a028935fa2b07c1621c94/src/main/java/org/example/project2/domain/matching/service/request/RealtimeMatchWaitingRepairService.java">요청별 복구 판단</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/blob/310120e7ba6de85c372a028935fa2b07c1621c94/src/main/java/org/example/project2/domain/matching/service/proposal/MatchResultCreatedEventHandler.java">매칭 결과 알림</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/pull/44">PR #44</a><a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/pull/46">PR #46</a></div></footer>
+</figure><p>추가로 대기 키 삭제 시 205건 복구, 대기 유효 시간 초과 시 205건 만료를 각각 확인했습니다. 별도 반복 보정 실험에서도 기존 만료 시각과 DB 수정 시각이 유지됐습니다.</p>
+<p class="scope-note">로컬 Docker의 실제 PostgreSQL·Valkey에서 시나리오별 1회 검증했습니다. 보정 메서드를 직접 호출했으며, 실제 스케줄러의 복구 시간과 WebSocket 알림 전달은 검증하지 않았습니다.</p>
+<p class="source-links">근거: <a href="https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04/blob/310120e7ba6de85c372a028935fa2b07c1621c94/src/main/java/org/example/project2/domain/matching/service/request/RealtimeMatchWaitingReconciliationService.java">보정 구현</a> · <a href="https://github.com/ImJhoon/majuhankki/blob/ee7d2ba113e892bb92dd693223dcfc58d3acb95b/src/test/java/org/example/project2/domain/matching/service/request/RealtimeMatchWaitingRecoveryIntegrationTest.java">복구 테스트</a> · <a href="https://github.com/ImJhoon/majuhankki/blob/ee7d2ba113e892bb92dd693223dcfc58d3acb95b/performance/%EB%A7%A4%EC%B9%AD_%EC%8B%A0%EB%A2%B0%EC%84%B1_%EA%B2%80%EC%A6%9D_%EA%B2%B0%EA%B3%BC.md">측정 보고서</a></p>
 </section>
 <section id="majuhankki-other-work" class="document-section" aria-labelledby="majuhankki-other-work-title"><header class="section-header"><h3 id="majuhankki-other-work-title"><span class="section-number" aria-hidden="true">05</span>그 밖의 작업</h3></header>
 <ul class="detail-list">
