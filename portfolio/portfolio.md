@@ -21,7 +21,7 @@
 | 기간 · 인원 | 2026.09.22 \~ 2026.11.04 (약 6주) · 4명 |
 | 담당 | 회원·인증 전 영역 (설계, API, 프론트 연동, 부하 측정·개선), 백엔드 초기 환경 구성 |
 | 기술 | Java 17, Spring Boot 4, Spring Security, JPA, PostgreSQL, Redis, Caffeine, React, Docker, GitHub Actions, k6 |
-| 저장소 | [GitHub](https://github.com/prgrms-aibe-devcourse/AIBE7_FinalProject_Team3) |
+| 저장소 | [GitHub](https://github.com/ImJhoon/GRAB) |
 
 #### 시스템 아키텍처
 
@@ -200,9 +200,7 @@ flowchart TB
 | 기간 · 인원 | 2026.08.21 \~ 2026.09.03 (2주) · 2명 |
 | 담당 | 실시간 매칭 전 과정 (요청, 후보 탐색, 제안, 확정, DB–Valkey 정합성), 인증·보안 기반, 성향 설문, 후기, 초기 환경 구성 |
 | 기술 | Java 17, Spring Boot 4, Spring Security, JPA, PostgreSQL (PostGIS, pgvector), Valkey, WebSocket(STOMP), Spring AI, Docker |
-| 저장소 | [GitHub](https://github.com/prgrms-aibe-devcourse/AIBE7-Project2-Team04) |
-
-팀 프로젝트의 구현 설명은 기준 커밋 `310120e`를 따릅니다. 프로젝트 종료 후 추가한 검증은 개인 저장소의 `ee7d2ba`를 기준으로 별도 표기했습니다. 후보 선정은 본인 구현 시점(PR #55)과 후속 팀 변경을 구분했습니다.
+| 저장소 | [GitHub](https://github.com/ImJhoon/majuhankki) |
 
 #### 시스템 아키텍처
 
@@ -244,7 +242,7 @@ flowchart TB
 
 프로젝트 종료 후 실제 PostgreSQL에서 양쪽 동시 수락, 동일 수락 재시도, 하나의 요청을 공유하는 경쟁 제안, 수락과 거절·취소·만료의 경합 등 6종 시나리오를 각 100회 검증했습니다. 총 600회에서 중복 매칭·상태 불일치·데드락·타임아웃과 예상하지 못한 작업 오류는 관측되지 않았습니다.
 
-별도의 잠금 제거 실험에서 제안 잠금을 제거하면 사용자 결정이 유실됐고, 요청 잠금까지 제거하면 중복 매칭 저장 시도를 UNIQUE 제약이 거부했습니다. 상태 전이를 보호하는 잠금과 중복 저장을 거부하는 DB 제약의 역할을 확인했습니다.
+별도 실험에서 잠금을 하나씩 제거해 어떤 문제가 생기는지 확인했습니다. 제안 잠금을 제거하자 두 사람이 동시에 수락해도 제안은 응답 대기 상태로 남았고, 매칭이 만들어지지 않았습니다. 요청 잠금까지 제거하자 하나의 요청을 서로 다른 두 매칭에 사용하려는 시도가 발생했습니다. 이때 DB의 UNIQUE 제약이 두 번째 매칭 저장을 막았습니다.
 
 **검증 범위**
 
@@ -272,7 +270,7 @@ PostgreSQL과 Valkey는 하나의 트랜잭션으로 함께 커밋할 수 없어
 
 | 확인한 상태 | 처리 |
 | :---- | :---- |
-| Valkey 조회 실패 | DB 상태를 유지하고 다음 순회에서 재시도 |
+| Valkey 연결 오류 등으로 키 확인 불가 | DB 상태를 유지하고 다음 보정 순회에서 Valkey를 다시 조회 |
 | 대기 정보 존재 | 현재 상태 유지 |
 | 정보 누락 · 대기 시간 남음 | 남은 시간만큼 대기 키·위치 등록 복구 |
 | 정보 누락 · 대기 시간 지남 | DB 요청 만료 후 Valkey 정리 |
